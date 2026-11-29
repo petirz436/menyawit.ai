@@ -1,0 +1,373 @@
+"""
+Tahap 3 — Pemodelan XGBoost Multi-Horizon (h = 1, 5, 20)
+Skenario:
+  1. internal_only       : Fitur internal FCPO + fitur kalender
+  2. internal_external   : Fitur internal + variabel eksternal lagged (ZL, BZ, MYR, IDR)
+
+Validasi:
+  - Walk-forward expanding window (fold tahunan 2019–2026)
+  - Embargo sebesar `h` hari bursa antara train–val dan train–test (anti data leakage)
+  - Internal validation slice untuk early stopping (tidak menyentuh data test)
+"""
+
+import os
+import json
+import warnings
+import numpy as np
+import pandas as pd
+from xgboost import XGBRegressor
+from sklearn.metrics import (
+    mean_squared_error,
+    mean_absolute_error,
+    mean_absolute_percentage_error,
+)
+
+warnings.filterwarnings("ignore")
+
+# ==============================================================================
+# 1. KONFIGURASI PROYEK (Sesuaikan jika nama kolom berbeda)
+# ==============================================================================
+DATA_PATH = "data/processed/dataset_aligned.csv"
+OUTPUT_DIR = "outputs"
+MODEL_DIR = os.path.join(OUTPUT_DIR, "models", "xgboost")
+
+HORIZONS = [1, 5, 20]
+TEST_YEARS = list(range(2019, 2027))  # 8 fold tahunan: 2019–2026
+
+# True jika target berupa log-return: ln(P_{t+h} / P_t)
+# False jika target berupa simple % return: (P_{t+h} - P_t) / P_t
+IS_LOG_RETURN = True
+
+# Rasio ekor data train yang dijadikan validation set internal untuk early stopping
+VAL_RATIO = 0.15
+
+# Opsional: isi nama kolom secara eksplisit jika auto-detect kurang tepat (biarkan None untuk auto-detect)
+DATE_COL = None       # contoh: "Date" atau "date"
+PRICE_COL = None      # contoh: "fcpo_close" atau "Close"
+REGIME_COL = None     # contoh: "regime" atau "market_regime"
+
+# Kata kunci penanda fitur eksternal untuk pemisahan skenario Internal vs Eksternal
+EXTERNAL_KEYWORDS = ("zl", "soy", "bz", "brent", "myr", "idr", "usd", "crude")
+
+# Hyperparameter XGBoost dengan regularisasi ketat (mencegah overfitting pada return finansial)
+XGB_PARAMS = {
+    "n_estimators": 1000,
+    "learning_rate": 0.02,
+    "max_depth": 3,
+    "min_child_weight": 10,
+    "subsample": 0.8,
+    "colsample_bytree": 0.8,
+    "reg_alpha": 0.1,
+    "reg_lambda": 2.0,
+    "objective": "reg:squarederror",
+    "eval_metric": "rmse",
+    "early_stopping_rounds": 50,
+    "random_state": 42,
+    "n_jobs": -1,
+}
+
+
+# ==============================================================================
+# 2. FUNGSI BANTU (DETEKSI KOLOM, METRIK, REKONSTRUKSI HARGA)
+# ==============================================================================
+def detect_special_columns(df: pd.DataFrame):
+    """Mendeteksi kolom tanggal, harga acuan FCPO, dan label rezim pasar."""
+    cols_lower = {c.lower(): c for c in df.columns}
+
+    # Deteksi kolom tanggal
+    date_col = DATE_COL
+    if date_col is None:
+        for cand in ["date", "tanggal", "datetime", "timestamp"]:
+            if cand in cols_lower:
+                date_col = cols_lower[cand]
+                break
+        if date_col is None:
+            date_col = df.columns[0]
+
+    # Deteksi kolom harga penutupan FCPO saat ini (P_t)
+    price_col = PRICE_COL
+    if price_col is None:
+        priority_candidates = [
+            "fcpo_close", "fcpo_price", "close_fcpo", "cpo_close", "close", "price"
+        ]
+        for cand in priority_candidates:
+            if cand in cols_lower:
+                price_col = cols_lower[cand]
+                break
+        if price_col is None:
+            for c in df.columns:
+                cl = c.lower()
+                if ("fcpo" in cl or "cpo" in cl) and ("close" in cl or "price" in cl) and "ret" not in cl:
+                    price_col = c
+                    break
+
+    if price_col is None:
+        raise ValueError(
+            "Kolom harga FCPO tidak terdeteksi otomatis. "
+            "Silakan isi variabel PRICE_COL di bagian KONFIGURASI."
+        )
+
+    # Deteksi kolom rezim pasar (untuk evaluasi Tahap 4)
+    regime_col = REGIME_COL
+    if regime_col is None:
+        for c in df.columns:
+            if "regime" in c.lower():
+                regime_col = c
+                break
+
+    return date_col, price_col, regime_col
+
+
+def partition_features(df: pd.DataFrame, date_col: str, regime_col: str | None):
+    """
+    Memisahkan fitur numerik menjadi:
+      - internal_features : hanya fitur dari FCPO & kalender
+      - all_features      : internal + variabel eksternal (ZL, BZ, MYR, IDR)
+    Kolom target, tanggal, dan kolom non-fitur otomatis dikeluarkan.
+    """
+    exclude_cols = {date_col}
+    if regime_col is not None:
+        exclude_cols.add(regime_col)
+
+    # Keluarkan semua kolom target atau kolom future price agar tidak bocor
+    for c in df.columns:
+        cl = c.lower()
+        if cl.startswith("target_") or cl.startswith("future_") or cl.startswith("y_"):
+            exclude_cols.add(c)
+
+    numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
+    all_features = [c for c in numeric_cols if c not in exclude_cols]
+
+    external_features = [
+        c for c in all_features
+        if any(kw in c.lower() for kw in EXTERNAL_KEYWORDS)
+    ]
+    internal_features = [c for c in all_features if c not in external_features]
+
+    return internal_features, all_features, external_features
+
+
+def reconstruct_price(current_price: np.ndarray, ret: np.ndarray, is_log: bool = True) -> np.ndarray:
+    """Merekonstruksi harga P_{t+h} dari harga saat ini P_t dan return r_{t,h}."""
+    if is_log:
+        return current_price * np.exp(ret)
+    return current_price * (1.0 + ret)
+
+
+def directional_accuracy(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    """Persentase ketepatan arah naik/turun (mengabaikan return aktual tepat 0)."""
+    mask = y_true != 0
+    if mask.sum() == 0:
+        return np.nan
+    return float(np.mean(np.sign(y_true[mask]) == np.sign(y_pred[mask])) * 100.0)
+
+
+def compute_metrics(
+    actual_ret: np.ndarray,
+    pred_ret: np.ndarray,
+    actual_price: np.ndarray,
+    pred_price: np.ndarray,
+) -> dict:
+    """Menghitung metrik evaluasi pada skala return dan skala harga."""
+    return {
+        "rmse_ret": float(np.sqrt(mean_squared_error(actual_ret, pred_ret))),
+        "mae_ret": float(mean_absolute_error(actual_ret, pred_ret)),
+        "da_pct": directional_accuracy(actual_ret, pred_ret),
+        "rmse_price": float(np.sqrt(mean_squared_error(actual_price, pred_price))),
+        "mae_price": float(mean_absolute_error(actual_price, pred_price)),
+        "mape_price_pct": float(mean_absolute_percentage_error(actual_price, pred_price) * 100.0),
+    }
+
+
+# ==============================================================================
+# 3. ALUR UTAMA WALK-FORWARD TRAINING XGBOOST
+# ==============================================================================
+def run_xgboost_pipeline():
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    os.makedirs(MODEL_DIR, exist_ok=True)
+
+    # Muat dataset
+    df_raw = pd.read_csv(DATA_PATH)
+    date_col, price_col, regime_col = detect_special_columns(df_raw)
+
+    df_raw[date_col] = pd.to_datetime(df_raw[date_col])
+    df_raw = df_raw.sort_values(date_col).reset_index(drop=True)
+
+    internal_features, all_features, external_features = partition_features(
+        df_raw, date_col, regime_col
+    )
+
+    print("=" * 72)
+    print(f"Dataset dimuat       : {DATA_PATH} ({df_raw.shape[0]} baris x {df_raw.shape[1]} kolom)")
+    print(f"Kolom Tanggal        : {date_col}")
+    print(f"Kolom Harga Acuan    : {price_col}")
+    print(f"Kolom Rezim Pasar    : {regime_col}")
+    print(f"Fitur Internal ({len(internal_features)}) : {internal_features}")
+    print(f"Fitur Eksternal ({len(external_features)}): {external_features}")
+    print("=" * 72)
+
+    feature_sets = {
+        "internal_only": internal_features,
+        "internal_external": all_features,
+    }
+
+    # Simpan daftar fitur agar konsisten saat analisis SHAP di Tahap 4
+    with open(os.path.join(MODEL_DIR, "feature_sets.json"), "w", encoding="utf-8") as f:
+        json.dump(feature_sets, f, indent=2)
+
+    fold_metrics_records = []
+    prediction_frames = []
+
+    for horizon in HORIZONS:
+        target_col = f"target_ret_h{horizon}"
+        if target_col not in df_raw.columns:
+            raise ValueError(f"Kolom target '{target_col}' tidak ditemukan di dataset.")
+
+        # Hapus hanya baris yang targetnya NaN (umumnya h baris terakhir di ujung dataset)
+        df_h = df_raw.dropna(subset=[target_col]).reset_index(drop=True)
+        years = df_h[date_col].dt.year
+
+        for feat_name, feat_cols in feature_sets.items():
+            if len(feat_cols) == 0:
+                print(f"[SKIP] {feat_name} tidak memiliki fitur.")
+                continue
+
+            print(f"\n>>> Melatih XGBoost | Horizon h={horizon} | Fitur={feat_name} ({len(feat_cols)} fitur)")
+
+            for test_year in TEST_YEARS:
+                test_mask = years == test_year
+                if test_mask.sum() == 0:
+                    continue
+
+                test_indices = df_h.index[test_mask]
+                test_start_idx = int(test_indices[0])
+
+                # Embargo antara train dan test sebesar `horizon` hari bursa
+                # Baris terakhir train berada di (test_start_idx - horizon - 1),
+                # sehingga target P_{t+h}-nya berakhir maksimal di (test_start_idx - 1).
+                train_end_idx = test_start_idx - horizon
+                if train_end_idx <= 100:
+                    print(f"  [SKIP] Fold {test_year}: data train terlalu sedikit ({train_end_idx} baris).")
+                    continue
+
+                train_pool = df_h.iloc[:train_end_idx]
+                test_df = df_h.iloc[test_indices]
+
+                # Bagi train_pool menjadi train_sub dan val_sub dengan embargo internal
+                n_pool = len(train_pool)
+                val_size = max(int(n_pool * VAL_RATIO), 30)
+                val_start_pos = n_pool - val_size
+                train_sub_end_pos = val_start_pos - horizon
+
+                if train_sub_end_pos <= 50:
+                    print(f"  [SKIP] Fold {test_year}: data sub-train terlalu sedikit.")
+                    continue
+
+                train_sub = train_pool.iloc[:train_sub_end_pos]
+                val_sub = train_pool.iloc[val_start_pos:]
+
+                X_train, y_train = train_sub[feat_cols], train_sub[target_col]
+                X_val, y_val = val_sub[feat_cols], val_sub[target_col]
+                X_test, y_test = test_df[feat_cols], test_df[target_col]
+
+                # Latih model XGBoost
+                model = XGBRegressor(**XGB_PARAMS)
+                model.fit(
+                    X_train,
+                    y_train,
+                    eval_set=[(X_val, y_val)],
+                    verbose=False,
+                )
+
+                # Simpan model per fold (siap dipakai analisis SHAP di Tahap 4)
+                model_filename = f"xgb_{feat_name}_h{horizon}_fold{test_year}.json"
+                model.save_model(os.path.join(MODEL_DIR, model_filename))
+
+                # Prediksi return dan rekonstruksi ke skala harga
+                pred_ret = model.predict(X_test)
+                actual_ret = y_test.values
+                current_price = test_df[price_col].values
+
+                actual_price = reconstruct_price(current_price, actual_ret, IS_LOG_RETURN)
+                pred_price = reconstruct_price(current_price, pred_ret, IS_LOG_RETURN)
+
+                # Hitung metrik per fold
+                metrics = compute_metrics(actual_ret, pred_ret, actual_price, pred_price)
+                fold_metrics_records.append({
+                    "model": f"XGBoost_{feat_name}",
+                    "feature_set": feat_name,
+                    "horizon": horizon,
+                    "fold_year": test_year,
+                    "n_train": len(train_sub),
+                    "n_val": len(val_sub),
+                    "n_test": len(test_df),
+                    "best_iteration": int(getattr(model, "best_iteration", XGB_PARAMS["n_estimators"])),
+                    **metrics,
+                })
+
+                # Simpan detail prediksi baris demi baris untuk Tahap 4
+                pred_record = pd.DataFrame({
+                    "Date": test_df[date_col].values,
+                    "fold_year": test_year,
+                    "horizon": horizon,
+                    "feature_set": feat_name,
+                    "regime": test_df[regime_col].values if regime_col else "unknown",
+                    "current_price": current_price,
+                    "actual_ret": actual_ret,
+                    "pred_ret": pred_ret,
+                    "actual_price": actual_price,
+                    "pred_price": pred_price,
+                })
+                prediction_frames.append(pred_record)
+
+                print(
+                    f"  Fold {test_year} | n_test={len(test_df):3d} | "
+                    f"RMSE_price={metrics['rmse_price']:7.2f} | "
+                    f"MAPE={metrics['mape_price_pct']:5.2f}% | "
+                    f"DA={metrics['da_pct']:5.2f}% | "
+                    f"best_iter={getattr(model, 'best_iteration', '-')}"
+                )
+
+    # Gabungkan dan simpan hasil
+    df_fold_metrics = pd.DataFrame(fold_metrics_records)
+    df_predictions = pd.concat(prediction_frames, ignore_index=True)
+
+    # Hitung agregasi keseluruhan (out-of-sample gabungan 2019–2026) per horizon & skenario
+    summary_records = []
+    for (horizon, feat_name), grp in df_predictions.groupby(["horizon", "feature_set"]):
+        overall_metrics = compute_metrics(
+            grp["actual_ret"].values,
+            grp["pred_ret"].values,
+            grp["actual_price"].values,
+            grp["pred_price"].values,
+        )
+        summary_records.append({
+            "model": f"XGBoost_{feat_name}",
+            "feature_set": feat_name,
+            "horizon": horizon,
+            "n_total_test": len(grp),
+            **overall_metrics,
+        })
+    df_summary = pd.DataFrame(summary_records)
+
+    fold_path = os.path.join(OUTPUT_DIR, "xgboost_fold_results.csv")
+    summary_path = os.path.join(OUTPUT_DIR, "xgboost_results.csv")
+    pred_path = os.path.join(OUTPUT_DIR, "xgboost_predictions.csv")
+
+    df_fold_metrics.to_csv(fold_path, index=False)
+    df_summary.to_csv(summary_path, index=False)
+    df_predictions.to_csv(pred_path, index=False)
+
+    print("\n" + "=" * 72)
+    print("RINGKASAN PERFORMA OUT-OF-SAMPLE GABUNGAN (2019–2026)")
+    print("=" * 72)
+    print(df_summary.to_string(index=False))
+    print("\nFile tersimpan:")
+    print(f"  - Ringkasan metrik : {summary_path}")
+    print(f"  - Metrik per fold  : {fold_path}")
+    print(f"  - Prediksi detail  : {pred_path}")
+    print(f"  - Model tersimpan  : {MODEL_DIR}/")
+
+
+if __name__ == "__main__":
+    run_xgboost_pipeline()

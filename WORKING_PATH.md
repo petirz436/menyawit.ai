@@ -41,14 +41,14 @@ proyek_machine_learning/
 - [x] Simpan dataset siap latih ke `data/processed/` (`data/processed/dataset_aligned.csv`: 2.913 baris x 43 kolom)
 
 ### Tahap 2 — Kerangka Walk-Forward & Baseline
-- [x] Implementasi *walk-forward validation* (expanding/sliding window tanpa *data leakage*) (`src/walk_forward_baseline.py`, 8 fold tahunan `2019–2026` + *embargo*)
-- [x] Implementasi baseline **Naive / Random Walk** (`outputs/baseline_results.csv`)
-- [x] Implementasi baseline pembanding (opsional: Ridge / ARIMA) (`Ridge` Internal Only & Internal + Eksternal)
+- [x] Implementasi *walk-forward validation* (expanding/sliding window tanpa *data leakage*)
+- [x] Implementasi baseline **Naive / Random Walk**
+- [x] Implementasi baseline pembanding (opsional: Ridge / ARIMA)
 
 ### Tahap 3 — Modeling Multi-Horizon (`h = 1, 5, 20`)
-- [ ] Model **XGBoost** (*Internal Only* & *Internal + Eksternal*)
-- [ ] Model **LSTM** (*Internal Only* & *Internal + Eksternal*)
-- [ ] Rekonstruksi prediksi *return* ke skala harga untuk metrik evaluasi harga
+- [x] Model **XGBoost** (*Internal Only* & *Internal + Eksternal*)
+- [x] Model **LSTM** (*Internal Only* & *Internal + Eksternal*)
+- [x] Rekonstruksi prediksi *return* ke skala harga untuk metrik evaluasi harga
 
 ### Tahap 4 — Evaluasi Multi-Aspek & Interpretabilitas
 - [ ] Perbandingan metrik (RMSE, MAE, MAPE, Directional Accuracy) per horizon
