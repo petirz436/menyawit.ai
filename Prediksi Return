@@ -1,0 +1,379 @@
+"""
+Tahap 3 — Rekonstruksi Prediksi Return ke Skala Harga & Metrik Evaluasi Harga
+Menggabungkan prediksi dari XGBoost, LSTM, (opsional Baseline/Ridge CSV),
+serta otomatis menghitung acuan Naive Random Walk pada tanggal uji yang identik.
+
+Output:
+  - outputs/all_reconstructed_predictions.csv
+  - outputs/price_evaluation_summary.csv
+  - outputs/price_evaluation_by_fold.csv
+  - outputs/figures/price_reconstruction_h{1,5,20}.png
+"""
+
+import os
+import warnings
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from sklearn.metrics import (
+    mean_squared_error,
+    mean_absolute_error,
+    mean_absolute_percentage_error,
+    median_absolute_error,
+    r2_score,
+)
+
+warnings.filterwarnings("ignore")
+
+# ==============================================================================
+# 1. KONFIGURASI
+# ==============================================================================
+DATA_PATH = "data/processed/dataset_aligned.csv"
+OUTPUT_DIR = "outputs"
+FIG_DIR = os.path.join(OUTPUT_DIR, "figures")
+
+HORIZONS = [1, 5, 20]
+IS_LOG_RETURN = True   # True jika target berupa log-return, False jika simple % return
+
+# Opsional: isi nama kolom jika perlu override auto-detect
+DATE_COL = None
+PRICE_COL = None
+
+# Daftar file prediksi yang akan digabungkan (file yang belum ada akan dilewati otomatis)
+PREDICTION_SOURCES = [
+    {"prefix": "XGBoost", "path": os.path.join(OUTPUT_DIR, "xgboost_predictions.csv")},
+    {"prefix": "LSTM", "path": os.path.join(OUTPUT_DIR, "lstm_predictions.csv")},
+    # Jika walk_forward_baseline.py juga menyimpan prediksi detail per baris, aktifkan baris ini:
+    {"prefix": "Baseline", "path": os.path.join(OUTPUT_DIR, "baseline_predictions.csv")},
+]
+
+
+# ==============================================================================
+# 2. FUNGSI BANTU
+# ==============================================================================
+def detect_columns(df: pd.DataFrame):
+    """Deteksi kolom tanggal dan harga penutupan FCPO pada dataset utama."""
+    cols_lower = {c.lower(): c for c in df.columns}
+
+    date_col = DATE_COL
+    if date_col is None:
+        for cand in ["date", "tanggal", "datetime", "timestamp"]:
+            if cand in cols_lower:
+                date_col = cols_lower[cand]
+                break
+        if date_col is None:
+            date_col = df.columns[0]
+
+    price_col = PRICE_COL
+    if price_col is None:
+        for cand in ["fcpo_close", "fcpo_price", "close_fcpo", "cpo_close", "close", "price"]:
+            if cand in cols_lower:
+                price_col = cols_lower[cand]
+                break
+        if price_col is None:
+            for c in df.columns:
+                cl = c.lower()
+                if ("fcpo" in cl or "cpo" in cl) and ("close" in cl or "price" in cl) and "ret" not in cl:
+                    price_col = c
+                    break
+
+    if price_col is None:
+        raise ValueError("Kolom harga FCPO tidak terdeteksi. Isi PRICE_COL secara eksplisit.")
+
+    return date_col, price_col
+
+
+def reconstruct_price(base_price: np.ndarray, ret: np.ndarray, is_log: bool = True) -> np.ndarray:
+    """Mengonversi return r_{t,h} kembali ke harga P_{t+h}."""
+    if is_log:
+        return base_price * np.exp(ret)
+    return base_price * (1.0 + ret)
+
+
+def directional_accuracy(actual_ret: np.ndarray, pred_ret: np.ndarray) -> float:
+    """Persentase ketepatan arah pergerakan harga."""
+    mask = actual_ret != 0
+    if mask.sum() == 0:
+        return np.nan
+    return float(np.mean(np.sign(actual_ret[mask]) == np.sign(pred_ret[mask])) * 100.0)
+
+
+def compute_price_metrics(df_grp: pd.DataFrame) -> dict:
+    """Menghitung metrik evaluasi komprehensif pada skala harga (dan arah)."""
+    y_true = df_grp["actual_price"].values
+    y_pred = df_grp["pred_price"].values
+    err = y_pred - y_true
+
+    # Acuan Naive Random Walk tepat pada baris sampel yang sama (prediksi = harga hari t)
+    naive_pred = df_grp["current_price"].values
+    rmse_model = float(np.sqrt(mean_squared_error(y_true, y_pred)))
+    rmse_naive = float(np.sqrt(mean_squared_error(y_true, naive_pred)))
+    rel_rmse_vs_naive = rmse_model / rmse_naive if rmse_naive > 0 else np.nan
+
+    return {
+        "n_samples": int(len(df_grp)),
+        "rmse_price": rmse_model,
+        "mae_price": float(mean_absolute_error(y_true, y_pred)),
+        "medae_price": float(median_absolute_error(y_true, y_pred)),
+        "mape_price_pct": float(mean_absolute_percentage_error(y_true, y_pred) * 100.0),
+        "bias_price": float(np.mean(err)),          # >0 cenderung overestimate, <0 underestimate
+        "max_abs_err": float(np.max(np.abs(err))),
+        "r2_price": float(r2_score(y_true, y_pred)),
+        "rel_rmse_vs_naive": float(rel_rmse_vs_naive),  # < 1.0 berarti mengalahkan Random Walk
+        "da_pct": directional_accuracy(
+            df_grp["actual_ret"].values, df_grp["pred_ret"].values
+        ),
+    }
+
+
+def build_ground_truth_lookup(df_raw: pd.DataFrame, date_col: str, price_col: str) -> pd.DataFrame:
+    """
+    Membangun tabel referensi ground-truth untuk setiap horizon h:
+    memetakan (Date_t, horizon) -> (P_t, Target_Date_{t+h}, True_Price_{t+h}).
+    """
+    frames = []
+    for h in HORIZONS:
+        sub = pd.DataFrame({
+            "Date": df_raw[date_col],
+            "horizon": h,
+            "ref_current_price": df_raw[price_col],
+            "Target_Date": df_raw[date_col].shift(-h),
+            "true_future_price": df_raw[price_col].shift(-h),
+        })
+        frames.append(sub.dropna(subset=["true_future_price"]))
+    return pd.concat(frames, ignore_index=True)
+
+
+def load_and_reconstruct_all(gt_lookup: pd.DataFrame) -> pd.DataFrame:
+    """Memuat seluruh file prediksi, merekonstruksi harga, dan melakukan sanity check."""
+    loaded_frames = []
+
+    for src in PREDICTION_SOURCES:
+        path = src["path"]
+        prefix = src["prefix"]
+        if not os.path.exists(path):
+            print(f"[INFO] File belum ditemukan (dilewati): {path}")
+            continue
+
+        df_p = pd.read_csv(path)
+        df_p["Date"] = pd.to_datetime(df_p["Date"])
+
+        # Tentukan nama model standar
+        if "model" not in df_p.columns:
+            if "feature_set" in df_p.columns:
+                df_p["model"] = prefix + "_" + df_p["feature_set"].astype(str)
+            else:
+                df_p["model"] = prefix
+
+        if "feature_set" not in df_p.columns:
+            df_p["feature_set"] = "default"
+        if "regime" not in df_p.columns:
+            df_p["regime"] = "unknown"
+
+        # Gabungkan dengan ground-truth lookup (P_t, Target_Date, true_future_price)
+        merged = df_p.merge(gt_lookup, on=["Date", "horizon"], how="inner")
+
+        # Gunakan harga acuan terverifikasi dari dataset utama
+        merged["current_price"] = merged["ref_current_price"]
+
+        # Rekonstruksi eksplisit dari return ke skala harga
+        merged["reconstructed_actual_price"] = reconstruct_price(
+            merged["current_price"].values, merged["actual_ret"].values, IS_LOG_RETURN
+        )
+        merged["pred_price"] = reconstruct_price(
+            merged["current_price"].values, merged["pred_ret"].values, IS_LOG_RETURN
+        )
+
+        # Sanity check: selisih harga rekonstruksi aktual vs true_future_price (shift(-h))
+        max_diff = float(
+            np.max(np.abs(merged["reconstructed_actual_price"] - merged["true_future_price"]))
+        )
+        status = "OK" if max_diff < 1e-2 else "PERIKSA IS_LOG_RETURN / ALIGNMENT!"
+        print(
+            f"[LOAD] {path} | baris={len(merged):5d} | "
+            f"max_diff(reconstructed_actual vs P_t+h)={max_diff:.6f} [{status}]"
+        )
+
+        # Tetapkan actual_price dari harga aktual P_{t+h}
+        merged["actual_price"] = merged["true_future_price"]
+        merged["abs_error_price"] = np.abs(merged["pred_price"] - merged["actual_price"])
+        merged["pct_error_price"] = (
+            (merged["pred_price"] - merged["actual_price"]) / merged["actual_price"] * 100.0
+        )
+
+        keep_cols = [
+            "Date", "Target_Date", "fold_year", "horizon", "model", "feature_set",
+            "regime", "current_price", "actual_ret", "pred_ret",
+            "actual_price", "pred_price", "abs_error_price", "pct_error_price",
+        ]
+        loaded_frames.append(merged[keep_cols])
+
+    if not loaded_frames:
+        raise FileNotFoundError(
+            "Tidak ada file prediksi yang ditemukan di folder outputs/. "
+            "Jalankan train_xgboost.py atau train_lstm.py terlebih dahulu."
+        )
+
+    df_models = pd.concat(loaded_frames, ignore_index=True)
+
+    # Tambahkan acuan Naive Random Walk (pred_ret = 0 -> pred_price = P_t)
+    # tepat pada pasangan (Date, horizon) unik yang diuji oleh model ML
+    base_dates = (
+        df_models[["Date", "Target_Date", "fold_year", "horizon", "regime",
+                   "current_price", "actual_ret", "actual_price"]]
+        .drop_duplicates(subset=["Date", "horizon"])
+        .copy()
+    )
+    base_dates["model"] = "Naive_RandomWalk"
+    base_dates["feature_set"] = "baseline"
+    base_dates["pred_ret"] = 0.0
+    base_dates["pred_price"] = base_dates["current_price"]
+    base_dates["abs_error_price"] = np.abs(base_dates["pred_price"] - base_dates["actual_price"])
+    base_dates["pct_error_price"] = (
+        (base_dates["pred_price"] - base_dates["actual_price"])
+        / base_dates["actual_price"]
+        * 100.0
+    )
+
+    df_all = pd.concat([base_dates[df_models.columns], df_models], ignore_index=True)
+    return df_all.sort_values(["horizon", "model", "Date"]).reset_index(drop=True)
+
+
+def plot_reconstructed_prices(df_all: pd.DataFrame):
+    """Membuat grafik perbandingan harga aktual vs harga prediksi per horizon."""
+    os.makedirs(FIG_DIR, exist_ok=True)
+
+    for h in HORIZONS:
+        sub_h = df_all[df_all["horizon"] == h]
+        if sub_h.empty:
+            continue
+
+        # Ambil seri harga aktual unik terurut berdasarkan Target_Date (t+h)
+        actual_series = (
+            sub_h[["Target_Date", "actual_price"]]
+            .drop_duplicates(subset=["Target_Date"])
+            .sort_values("Target_Date")
+        )
+
+        fig, axes = plt.subplots(2, 1, figsize=(14, 8), sharex=True,
+                                 gridspec_kw={"height_ratios": [3, 1]})
+
+        # Panel atas: Harga Aktual vs Prediksi
+        axes[0].plot(
+            actual_series["Target_Date"],
+            actual_series["actual_price"],
+            label="Harga Aktual FCPO",
+            color="black",
+            linewidth=1.6,
+            zorder=5,
+        )
+
+        models_to_plot = [m for m in sub_h["model"].unique() if m != "Naive_RandomWalk"]
+        for model_name in models_to_plot:
+            m_df = sub_h[sub_h["model"] == model_name].sort_values("Target_Date")
+            axes[0].plot(
+                m_df["Target_Date"],
+                m_df["pred_price"],
+                label=model_name,
+                linewidth=1.1,
+                alpha=0.85,
+            )
+            # Panel bawah: Error persentase (%)
+            axes[1].plot(
+                m_df["Target_Date"],
+                m_df["pct_error_price"],
+                label=model_name,
+                linewidth=0.9,
+                alpha=0.75,
+            )
+
+        axes[0].set_title(f"Rekonstruksi Harga Prediksi FCPO — Horizon h = {h} Hari Bursa (2019–2026)")
+        axes[0].set_ylabel("Harga FCPO")
+        axes[0].legend(loc="upper left", ncol=2, fontsize=9)
+        axes[0].grid(True, alpha=0.3)
+
+        axes[1].axhline(0.0, color="black", linestyle="--", linewidth=0.9)
+        axes[1].set_title("Persentase Error Harga: (Prediksi - Aktual) / Aktual (%)")
+        axes[1].set_xlabel("Tanggal Target (t + h)")
+        axes[1].set_ylabel("Error (%)")
+        axes[1].grid(True, alpha=0.3)
+
+        plt.tight_layout()
+        fig_path = os.path.join(FIG_DIR, f"price_reconstruction_h{h}.png")
+        plt.savefig(fig_path, dpi=150)
+        plt.close(fig)
+        print(f"[PLOT] Tersimpan: {fig_path}")
+
+
+# ==============================================================================
+# 3. EKSEKUSI UTAMA
+# ==============================================================================
+def main():
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+    df_raw = pd.read_csv(DATA_PATH)
+    date_col, price_col = detect_columns(df_raw)
+    df_raw[date_col] = pd.to_datetime(df_raw[date_col])
+    df_raw = df_raw.sort_values(date_col).reset_index(drop=True)
+
+    gt_lookup = build_ground_truth_lookup(df_raw, date_col, price_col)
+    df_all = load_and_reconstruct_all(gt_lookup)
+
+    # 1. Metrik agregat out-of-sample (2019–2026) per horizon & model
+    summary_rows = []
+    for (horizon, model_name, feat_set), grp in df_all.groupby(
+        ["horizon", "model", "feature_set"]
+    ):
+        summary_rows.append({
+            "horizon": horizon,
+            "model": model_name,
+            "feature_set": feat_set,
+            **compute_price_metrics(grp),
+        })
+    df_summary = pd.DataFrame(summary_rows).sort_values(
+        ["horizon", "rmse_price"]
+    ).reset_index(drop=True)
+
+    # 2. Metrik per fold tahunan (untuk memeriksa stabilitas antar tahun, misal gejolak 2022)
+    fold_rows = []
+    for (horizon, model_name, fold_year), grp in df_all.groupby(
+        ["horizon", "model", "fold_year"]
+    ):
+        fold_rows.append({
+            "horizon": horizon,
+            "model": model_name,
+            "fold_year": fold_year,
+            **compute_price_metrics(grp),
+        })
+    df_by_fold = pd.DataFrame(fold_rows).sort_values(
+        ["horizon", "fold_year", "rmse_price"]
+    ).reset_index(drop=True)
+
+    # Simpan seluruh output
+    all_pred_path = os.path.join(OUTPUT_DIR, "all_reconstructed_predictions.csv")
+    summary_path = os.path.join(OUTPUT_DIR, "price_evaluation_summary.csv")
+    by_fold_path = os.path.join(OUTPUT_DIR, "price_evaluation_by_fold.csv")
+
+    df_all.to_csv(all_pred_path, index=False)
+    df_summary.to_csv(summary_path, index=False)
+    df_by_fold.to_csv(by_fold_path, index=False)
+
+    # Buat visualisasi
+    plot_reconstructed_prices(df_all)
+
+    print("\n" + "=" * 95)
+    print("RINGKASAN METRIK EVALUASI SKALA HARGA (DIURUTKAN DARI RMSE TERENDAH PER HORIZON)")
+    print("=" * 95)
+    display_cols = [
+        "horizon", "model", "rmse_price", "mae_price",
+        "mape_price_pct", "rel_rmse_vs_naive", "bias_price", "da_pct",
+    ]
+    print(df_summary[display_cols].to_string(index=False, float_format=lambda x: f"{x:,.3f}"))
+    print("\nFile tersimpan:")
+    print(f"  - Prediksi gabungan : {all_pred_path}")
+    print(f"  - Ringkasan metrik  : {summary_path}")
+    print(f"  - Metrik per fold   : {by_fold_path}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,469 @@
+"""
+Tahap 3 — Pemodelan Deep Learning LSTM Multi-Horizon (h = 1, 5, 20)
+Skenario:
+  1. internal_only       : Fitur internal FCPO + fitur kalender
+  2. internal_external   : Fitur internal + variabel eksternal lagged (ZL, BZ, MYR, IDR)
+
+Validasi & Pencegahan Data Leakage:
+  - Walk-forward expanding window (fold tahunan 2019–2026)
+  - Embargo sebesar `h` hari bursa antara train–val dan val–test
+  - Imputasi & Scaling (RobustScaler untuk fitur, StandardScaler untuk target)
+    di-fit HANYA pada sub-train di tiap fold
+  - Sequence lookback dibangun mempertahankan konteks historis sehingga tanggal
+    uji identik 100% dengan XGBoost & Baseline
+"""
+
+import os
+import gc
+import json
+import warnings
+import numpy as np
+import pandas as pd
+
+# Kurangi log verbose TensorFlow sebelum import
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
+
+import tensorflow as tf
+from tensorflow.keras import layers, models, optimizers, losses, callbacks, regularizers
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import RobustScaler, StandardScaler
+from sklearn.metrics import (
+    mean_squared_error,
+    mean_absolute_error,
+    mean_absolute_percentage_error,
+)
+
+warnings.filterwarnings("ignore")
+
+# ==============================================================================
+# 1. KONFIGURASI PROYEK (Diselaraskan dengan train_xgboost.py)
+# ==============================================================================
+DATA_PATH = "data/processed/dataset_aligned.csv"
+OUTPUT_DIR = "outputs"
+MODEL_DIR = os.path.join(OUTPUT_DIR, "models", "lstm")
+
+HORIZONS = [1, 5, 20]
+TEST_YEARS = list(range(2019, 2027))  # 8 fold tahunan: 2019–2026
+IS_LOG_RETURN = True                  # True = log-return, False = simple % return
+VAL_RATIO = 0.15
+
+# Opsional: isi eksplisit jika auto-detect perlu dioverride
+DATE_COL = None
+PRICE_COL = None
+REGIME_COL = None
+EXTERNAL_KEYWORDS = ("zl", "soy", "bz", "brent", "myr", "idr", "usd", "crude")
+
+# Hyperparameter LSTM (ringkas & terregularisasi agar tidak overfit pada ~2.900 baris)
+LSTM_CONFIG = {
+    "lookback": 20,          # 20 hari bursa (~1 bulan konteks urutan waktu)
+    "lstm_units": 32,        # Kapasitas ringkas untuk rasio signal-to-noise finansial
+    "dense_units": 16,
+    "dropout_rate": 0.25,
+    "l2_reg": 1e-4,
+    "learning_rate": 1e-3,
+    "batch_size": 32,
+    "epochs": 80,
+    "patience_es": 12,       # EarlyStopping patience
+    "patience_lr": 5,        # ReduceLROnPlateau patience
+    "seed": 42,
+}
+
+
+# ==============================================================================
+# 2. FUNGSI BANTU (DETEKSI KOLOM, SEQUENCE, ARSITEKTUR, METRIK)
+# ==============================================================================
+def detect_special_columns(df: pd.DataFrame):
+    """Mendeteksi kolom tanggal, harga acuan FCPO, dan label rezim pasar."""
+    cols_lower = {c.lower(): c for c in df.columns}
+
+    date_col = DATE_COL
+    if date_col is None:
+        for cand in ["date", "tanggal", "datetime", "timestamp"]:
+            if cand in cols_lower:
+                date_col = cols_lower[cand]
+                break
+        if date_col is None:
+            date_col = df.columns[0]
+
+    price_col = PRICE_COL
+    if price_col is None:
+        priority_candidates = [
+            "fcpo_close", "fcpo_price", "close_fcpo", "cpo_close", "close", "price"
+        ]
+        for cand in priority_candidates:
+            if cand in cols_lower:
+                price_col = cols_lower[cand]
+                break
+        if price_col is None:
+            for c in df.columns:
+                cl = c.lower()
+                if ("fcpo" in cl or "cpo" in cl) and ("close" in cl or "price" in cl) and "ret" not in cl:
+                    price_col = c
+                    break
+
+    if price_col is None:
+        raise ValueError(
+            "Kolom harga FCPO tidak terdeteksi otomatis. "
+            "Silakan isi variabel PRICE_COL di bagian KONFIGURASI."
+        )
+
+    regime_col = REGIME_COL
+    if regime_col is None:
+        for c in df.columns:
+            if "regime" in c.lower():
+                regime_col = c
+                break
+
+    return date_col, price_col, regime_col
+
+
+def partition_features(df: pd.DataFrame, date_col: str, regime_col: str | None):
+    """Memisahkan fitur internal FCPO dan fitur internal + eksternal."""
+    exclude_cols = {date_col}
+    if regime_col is not None:
+        exclude_cols.add(regime_col)
+
+    for c in df.columns:
+        cl = c.lower()
+        if cl.startswith("target_") or cl.startswith("future_") or cl.startswith("y_"):
+            exclude_cols.add(c)
+
+    numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
+    all_features = [c for c in numeric_cols if c not in exclude_cols]
+
+    external_features = [
+        c for c in all_features
+        if any(kw in c.lower() for kw in EXTERNAL_KEYWORDS)
+    ]
+    internal_features = [c for c in all_features if c not in external_features]
+
+    return internal_features, all_features, external_features
+
+
+def build_sequences_for_indices(
+    X_scaled: np.ndarray,
+    y_values: np.ndarray,
+    indices: np.ndarray,
+    lookback: int,
+):
+    """
+    Membentuk tensor 3D (n_samples, lookback, n_features) untuk daftar indeks target.
+    Untuk tiap indeks `idx` (hari t), jendela input mengambil baris [idx - lookback + 1 .. idx].
+    """
+    valid_indices = [int(idx) for idx in indices if idx >= lookback - 1]
+    X_seq = np.array(
+        [X_scaled[idx - lookback + 1 : idx + 1] for idx in valid_indices],
+        dtype=np.float32,
+    )
+    y_seq = np.array([y_values[idx] for idx in valid_indices], dtype=np.float32)
+    return X_seq, y_seq, np.array(valid_indices, dtype=int)
+
+
+def build_lstm_model(lookback: int, n_features: int, cfg: dict) -> tf.keras.Model:
+    """Membangun arsitektur LSTM ringkas dengan regularisasi L2, Dropout, dan Huber Loss."""
+    reg = regularizers.l2(cfg["l2_reg"])
+
+    model = models.Sequential([
+        layers.Input(shape=(lookback, n_features)),
+        layers.LSTM(
+            cfg["lstm_units"],
+            return_sequences=False,
+            kernel_regularizer=reg,
+            recurrent_regularizer=reg,
+        ),
+        layers.Dropout(cfg["dropout_rate"]),
+        layers.Dense(cfg["dense_units"], activation="relu", kernel_regularizer=reg),
+        layers.Dropout(cfg["dropout_rate"] * 0.8),
+        layers.Dense(1, activation="linear"),
+    ])
+
+    model.compile(
+        optimizer=optimizers.Adam(learning_rate=cfg["learning_rate"], clipnorm=1.0),
+        loss=losses.Huber(delta=1.0),  # delta=1.0 pada target yang sudah di-standardize (1 std)
+        metrics=["mae"],
+    )
+    return model
+
+
+def reconstruct_price(current_price: np.ndarray, ret: np.ndarray, is_log: bool = True) -> np.ndarray:
+    """Merekonstruksi harga P_{t+h} dari harga saat ini P_t dan return r_{t,h}."""
+    if is_log:
+        return current_price * np.exp(ret)
+    return current_price * (1.0 + ret)
+
+
+def directional_accuracy(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    """Persentase ketepatan arah naik/turun (mengabaikan return aktual tepat 0)."""
+    mask = y_true != 0
+    if mask.sum() == 0:
+        return np.nan
+    return float(np.mean(np.sign(y_true[mask]) == np.sign(y_pred[mask])) * 100.0)
+
+
+def compute_metrics(
+    actual_ret: np.ndarray,
+    pred_ret: np.ndarray,
+    actual_price: np.ndarray,
+    pred_price: np.ndarray,
+) -> dict:
+    """Menghitung metrik evaluasi pada skala return dan skala harga."""
+    return {
+        "rmse_ret": float(np.sqrt(mean_squared_error(actual_ret, pred_ret))),
+        "mae_ret": float(mean_absolute_error(actual_ret, pred_ret)),
+        "da_pct": directional_accuracy(actual_ret, pred_ret),
+        "rmse_price": float(np.sqrt(mean_squared_error(actual_price, pred_price))),
+        "mae_price": float(mean_absolute_error(actual_price, pred_price)),
+        "mape_price_pct": float(mean_absolute_percentage_error(actual_price, pred_price) * 100.0),
+    }
+
+
+# ==============================================================================
+# 3. ALUR UTAMA WALK-FORWARD TRAINING LSTM
+# ==============================================================================
+def run_lstm_pipeline():
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    os.makedirs(MODEL_DIR, exist_ok=True)
+
+    tf.keras.utils.set_random_seed(LSTM_CONFIG["seed"])
+
+    df_raw = pd.read_csv(DATA_PATH)
+    date_col, price_col, regime_col = detect_special_columns(df_raw)
+
+    df_raw[date_col] = pd.to_datetime(df_raw[date_col])
+    df_raw = df_raw.sort_values(date_col).reset_index(drop=True)
+
+    internal_features, all_features, external_features = partition_features(
+        df_raw, date_col, regime_col
+    )
+
+    print("=" * 72)
+    print(f"Dataset dimuat       : {DATA_PATH} ({df_raw.shape[0]} baris x {df_raw.shape[1]} kolom)")
+    print(f"Device TensorFlow    : {tf.config.list_physical_devices()}")
+    print(f"Kolom Tanggal        : {date_col}")
+    print(f"Kolom Harga Acuan    : {price_col}")
+    print(f"Kolom Rezim Pasar    : {regime_col}")
+    print(f"Lookback Window      : {LSTM_CONFIG['lookback']} hari bursa")
+    print(f"Fitur Internal ({len(internal_features)}) : {internal_features}")
+    print(f"Fitur Eksternal ({len(external_features)}): {external_features}")
+    print("=" * 72)
+
+    feature_sets = {
+        "internal_only": internal_features,
+        "internal_external": all_features,
+    }
+
+    with open(os.path.join(MODEL_DIR, "feature_sets.json"), "w", encoding="utf-8") as f:
+        json.dump(feature_sets, f, indent=2)
+
+    lookback = LSTM_CONFIG["lookback"]
+    fold_metrics_records = []
+    prediction_frames = []
+
+    for horizon in HORIZONS:
+        target_col = f"target_ret_h{horizon}"
+        if target_col not in df_raw.columns:
+            raise ValueError(f"Kolom target '{target_col}' tidak ditemukan di dataset.")
+
+        df_h = df_raw.dropna(subset=[target_col]).reset_index(drop=True)
+        years = df_h[date_col].dt.year
+        y_all = df_h[target_col].values.astype(np.float32)
+
+        for feat_name, feat_cols in feature_sets.items():
+            if len(feat_cols) == 0:
+                print(f"[SKIP] {feat_name} tidak memiliki fitur.")
+                continue
+
+            print(f"\n>>> Melatih LSTM | Horizon h={horizon} | Fitur={feat_name} ({len(feat_cols)} fitur)")
+
+            # Ganti inf/-inf menjadi NaN agar aman saat imputasi per fold
+            X_raw_full = (
+                df_h[feat_cols]
+                .replace([np.inf, -np.inf], np.nan)
+                .values.astype(np.float32)
+            )
+
+            for test_year in TEST_YEARS:
+                test_mask = years == test_year
+                if test_mask.sum() == 0:
+                    continue
+
+                test_indices = df_h.index[test_mask].to_numpy()
+                test_start_idx = int(test_indices[0])
+
+                # Embargo sebesar `horizon` hari bursa antara train_pool dan test
+                train_end_idx = test_start_idx - horizon
+                if train_end_idx <= 100 + lookback:
+                    print(f"  [SKIP] Fold {test_year}: data train terlalu sedikit ({train_end_idx} baris).")
+                    continue
+
+                # Bagi train_pool menjadi train_sub dan val_sub dengan embargo internal
+                val_size = max(int(train_end_idx * VAL_RATIO), 30)
+                val_start_pos = train_end_idx - val_size
+                train_sub_end_pos = val_start_pos - horizon
+
+                if train_sub_end_pos <= 50 + lookback:
+                    print(f"  [SKIP] Fold {test_year}: data sub-train terlalu sedikit.")
+                    continue
+
+                train_sub_indices = np.arange(0, train_sub_end_pos)
+                val_sub_indices = np.arange(val_start_pos, train_end_idx)
+
+                # --- Fit Imputer & Scaler HANYA pada train_sub (anti data leakage) ---
+                imputer = SimpleImputer(strategy="median")
+                x_scaler = RobustScaler()
+
+                X_train_fit = imputer.fit_transform(X_raw_full[:train_sub_end_pos])
+                x_scaler.fit(X_train_fit)
+
+                # Transform hanya sampai ujung test fold (hemat komputasi & bersih)
+                max_needed_idx = int(test_indices[-1]) + 1
+                X_scaled_slice = x_scaler.transform(
+                    imputer.transform(X_raw_full[:max_needed_idx])
+                ).astype(np.float32)
+                # Klip nilai ekstrem hasil scaling untuk menjaga stabilitas gradien LSTM
+                X_scaled_slice = np.clip(X_scaled_slice, -10.0, 10.0)
+
+                # Bangun sequence 3D untuk train_sub, val_sub, dan test
+                X_train_seq, y_train_seq, _ = build_sequences_for_indices(
+                    X_scaled_slice, y_all, train_sub_indices, lookback
+                )
+                X_val_seq, y_val_seq, _ = build_sequences_for_indices(
+                    X_scaled_slice, y_all, val_sub_indices, lookback
+                )
+                X_test_seq, actual_ret, valid_test_idx = build_sequences_for_indices(
+                    X_scaled_slice, y_all, test_indices, lookback
+                )
+
+                # Scaling target (y) berdasarkan statistik train_sub agar gradien optimal
+                y_scaler = StandardScaler()
+                y_train_scaled = y_scaler.fit_transform(y_train_seq.reshape(-1, 1)).ravel()
+                y_val_scaled = y_scaler.transform(y_val_seq.reshape(-1, 1)).ravel()
+
+                # Bersihkan graph sesi sebelumnya agar memori tetap stabil di 48 iterasi
+                tf.keras.backend.clear_session()
+                tf.keras.utils.set_random_seed(LSTM_CONFIG["seed"] + test_year)
+
+                model = build_lstm_model(lookback, len(feat_cols), LSTM_CONFIG)
+
+                cb_list = [
+                    callbacks.EarlyStopping(
+                        monitor="val_loss",
+                        patience=LSTM_CONFIG["patience_es"],
+                        restore_best_weights=True,
+                    ),
+                    callbacks.ReduceLROnPlateau(
+                        monitor="val_loss",
+                        factor=0.5,
+                        patience=LSTM_CONFIG["patience_lr"],
+                        min_lr=1e-5,
+                        verbose=0,
+                    ),
+                ]
+
+                history = model.fit(
+                    X_train_seq,
+                    y_train_scaled,
+                    validation_data=(X_val_seq, y_val_scaled),
+                    epochs=LSTM_CONFIG["epochs"],
+                    batch_size=LSTM_CONFIG["batch_size"],
+                    shuffle=True,   # Aman mengacak antar sequence yang sudah terbentuk
+                    callbacks=cb_list,
+                    verbose=0,
+                )
+
+                best_epoch = int(np.argmin(history.history["val_loss"]) + 1)
+
+                # Simpan model per fold
+                model_filename = f"lstm_{feat_name}_h{horizon}_fold{test_year}.keras"
+                model.save(os.path.join(MODEL_DIR, model_filename))
+
+                # Prediksi return, kembalikan ke skala asli, lalu rekonstruksi harga
+                pred_ret_scaled = model.predict(X_test_seq, batch_size=64, verbose=0)
+                pred_ret = y_scaler.inverse_transform(pred_ret_scaled).ravel()
+
+                test_df_valid = df_h.iloc[valid_test_idx]
+                current_price = test_df_valid[price_col].values
+
+                actual_price = reconstruct_price(current_price, actual_ret, IS_LOG_RETURN)
+                pred_price = reconstruct_price(current_price, pred_ret, IS_LOG_RETURN)
+
+                metrics = compute_metrics(actual_ret, pred_ret, actual_price, pred_price)
+                fold_metrics_records.append({
+                    "model": f"LSTM_{feat_name}",
+                    "feature_set": feat_name,
+                    "horizon": horizon,
+                    "fold_year": test_year,
+                    "n_train": len(X_train_seq),
+                    "n_val": len(X_val_seq),
+                    "n_test": len(X_test_seq),
+                    "best_epoch": best_epoch,
+                    **metrics,
+                })
+
+                pred_record = pd.DataFrame({
+                    "Date": test_df_valid[date_col].values,
+                    "fold_year": test_year,
+                    "horizon": horizon,
+                    "feature_set": feat_name,
+                    "regime": test_df_valid[regime_col].values if regime_col else "unknown",
+                    "current_price": current_price,
+                    "actual_ret": actual_ret,
+                    "pred_ret": pred_ret,
+                    "actual_price": actual_price,
+                    "pred_price": pred_price,
+                })
+                prediction_frames.append(pred_record)
+
+                print(
+                    f"  Fold {test_year} | n_test={len(X_test_seq):3d} | "
+                    f"RMSE_price={metrics['rmse_price']:7.2f} | "
+                    f"MAPE={metrics['mape_price_pct']:5.2f}% | "
+                    f"DA={metrics['da_pct']:5.2f}% | "
+                    f"best_epoch={best_epoch:2d}"
+                )
+
+                del model
+                gc.collect()
+
+    # Gabungkan dan simpan hasil
+    df_fold_metrics = pd.DataFrame(fold_metrics_records)
+    df_predictions = pd.concat(prediction_frames, ignore_index=True)
+
+    summary_records = []
+    for (horizon, feat_name), grp in df_predictions.groupby(["horizon", "feature_set"]):
+        overall_metrics = compute_metrics(
+            grp["actual_ret"].values,
+            grp["pred_ret"].values,
+            grp["actual_price"].values,
+            grp["pred_price"].values,
+        )
+        summary_records.append({
+            "model": f"LSTM_{feat_name}",
+            "feature_set": feat_name,
+            "horizon": horizon,
+            "n_total_test": len(grp),
+            **overall_metrics,
+        })
+    df_summary = pd.DataFrame(summary_records)
+
+    fold_path = os.path.join(OUTPUT_DIR, "lstm_fold_results.csv")
+    summary_path = os.path.join(OUTPUT_DIR, "lstm_results.csv")
+    pred_path = os.path.join(OUTPUT_DIR, "lstm_predictions.csv")
+
+    df_fold_metrics.to_csv(fold_path, index=False)
+    df_summary.to_csv(summary_path, index=False)
+    df_predictions.to_csv(pred_path, index=False)
+
+    print("\n" + "=" * 72)
+    print("RINGKASAN PERFORMA OUT-OF-SAMPLE GABUNGAN LSTM (2019–2026)")
+    print("=" * 72)
+    print(df_summary.to_string(index=False))
+    print("\nFile tersimpan:")
+    print(f"  - Ringkasan metrik : {summary_path}")
+    print(f"  - Metrik per fold  : {fold_path}")
+    print(f"  - Prediksi detail  : {pred_path}")
+    print(f"  - Model tersimpan  : {MODEL_DIR}/")
+
+
+if __name__ == "__main__":
+    run_lstm_pipeline()
