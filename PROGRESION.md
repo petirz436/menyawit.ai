@@ -23,6 +23,7 @@ Catatan progres, notulensi prompt input/output, serta riwayat perubahan file dan
 | 13 | `2026-11-22 20:16 WIB` | Tahap 2: Implementasi Walk-Forward Expanding Window + Embargo & Baseline Naive/Ridge | Selesai |
 | 14 | `2026-11-22 20:20 WIB` | Penjelasan arti metrik hasil Tahap 2 & parameter yang dapat diatur | Selesai |
 | 15 | `2026-11-22 20:26 WIB` | Pembuatan plot metrik & prediksi walk-forward baseline (`src/plot_baseline.py`) | Selesai |
+| 16 | `2026-11-22 20:30 WIB` | Penjelasan konsep Baseline dan Walk-Forward | Selesai |
 
 ---
 
@@ -370,4 +371,22 @@ Catatan progres, notulensi prompt input/output, serta riwayat perubahan file dan
 | **Ditambah** | `outputs/baseline_metrics_plot.png` | Grafik bar chart perbandingan RMSE & Directional Accuracy |
 | **Ditambah** | `outputs/baseline_predictions_plot.png` | Grafik harga aktual vs prediksi `h=1` dan `h=20` (`2019–2026`) |
 | **Diubah** | `PROGRESION.md` | Penambahan log Sesi #15 |
+| **Dihapus** | — | Tidak ada |
+
+---
+
+## Sesi #16 — `2026-11-22 20:30 WIB`
+
+### 1. Prompt Input
+- Meminta penjelasan mengenai maksud dari istilah **Baseline** dan **Walk-Forward**.
+
+### 2. Hasil Output
+- Memberikan penjelasan konseptual dengan analogi sederhana mengenai fungsi **Baseline** (*Naive* & *Ridge*) sebagai patokan pembanding minimum dan **Walk-Forward** sebagai simulasi uji maju kronologis tanpa mengintip masa depan.
+
+### 3. Perubahan File & Program
+
+| Aksi | File / Program | Keterangan |
+| :--- | :--- | :--- |
+| **Ditambah** | — | Tidak ada |
+| **Diubah** | `PROGRESION.md` | Penambahan log Sesi #16 |
 | **Dihapus** | — | Tidak ada |
