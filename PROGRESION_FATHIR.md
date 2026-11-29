@@ -1,4 +1,4 @@
-# PROGRESION.md — Proyek Prediksi Multi-Horizon Harga Minyak Sawit Berjangka
+# PROGRESION_FATHIR.md — Proyek Prediksi Multi-Horizon Harga Minyak Sawit Berjangka
 
 Catatan progres, notulensi prompt input/output, serta riwayat perubahan file dan program.
 

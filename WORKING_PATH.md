@@ -1,6 +1,6 @@
 # WORKING_PATH.md — Peta Kerja & Checklist Proyek
 
-> **Aturan Agen**: Setiap agen yang bekerja di proyek ini **WAJIB** membaca `PROGRESION.md` dan `WORKING_PATH.md` terlebih dahulu, lalu mencatat setiap sesi prompt (tanggal, jam WIB, input, output, serta perubahan file/program) di `PROGRESION.md` dan memperbarui status ceklis di file ini.
+> **Aturan Agen**: Setiap agen yang bekerja di proyek ini **WAJIB** membaca `PROGRESION_FATHIR.md` (serta file log kontributor lain jika ada, misal `PROGRESION_BECAK.md`) dan `WORKING_PATH.md` terlebih dahulu, lalu mencatat setiap sesi prompt (tanggal, jam WIB, input, output, serta perubahan file/program) di file progres milik masing-masing (`PROGRESION_FATHIR.md` untuk Fathir) dan memperbarui status ceklis di file ini.
 
 ---
 
@@ -8,7 +8,7 @@
 
 ```text
 proyek_machine_learning/
-├── PROGRESION.md          # Notulensi wajib tiap sesi (input, output, changelog, timestamp)
+├── PROGRESION_FATHIR.md   # Notulensi wajib tiap sesi Fathir (input, output, changelog, timestamp)
 ├── WORKING_PATH.md        # Peta kerja & checklist progres (file ini)
 ├── data/
 │   ├── raw/               # Data mentah hasil scraping/download (FCPO, ZL=F, BZ=F, MYR=X, IDR=X)
